@@ -16,7 +16,18 @@ import time
 from contextlib import contextmanager
 
 import pandas as pd
-from mip import BINARY, CBC, CONTINUOUS, INTEGER, Model, Var, minimize, xsum
+from mip import (
+    BINARY,
+    CBC,
+    CONTINUOUS,
+    INTEGER,
+    Model,
+    OptimizationStatus,
+    SearchEmphasis,
+    Var,
+    minimize,
+    xsum,
+)
 from pandas.core.dtypes.inference import is_number
 from utils import (
     calc_adjustment_heatcurve,
@@ -32,6 +43,26 @@ from dao.prog.da_report import Report
 from dao.prog.ev_schedule import format_ev_charge_schedule
 
 _libc = ctypes.CDLL(None)
+
+
+def _boiler_heating_intervals(temperature, setpoint, spec_heat, cop, power, interval_s):
+    """Estimate the intervals needed to heat the boiler, including startup energy."""
+    heat = max(0.0, spec_heat * (setpoint - temperature) / 3600)
+    energy = 0.1 + heat / cop
+    return math.ceil((energy * 1000 / power) * 3600 / interval_s)
+
+
+def _boiler_has_start(start, end, temperatures, setpoint, spec_heat, cop, power, interval_s):
+    """Check for a start in the half-open window using the scheduler's horizon cutoff."""
+    horizon = len(temperatures)
+    for u in range(min(start + 1, horizon)):
+        intervals = _boiler_heating_intervals(
+            temperatures[u], setpoint, spec_heat, cop, power, interval_s
+        )
+        if u + intervals >= horizon:
+            end = min(end, u)
+            break
+    return start < end
 
 
 @contextmanager
@@ -434,6 +465,27 @@ class DaCalc(DaBase):
             f"Startoplossing uit vorige berekening: {len(start)} van "
             f"{len(start_vars)} geheeltallige variabelen"
         )
+
+    def retry_without_solution(self, model: Model, status):
+        """The node limit can end the search before any plan is found, even when the
+        model is feasible (2026-11-27 20:30 and 22:45: two-day horizon, previous plan
+        no longer valid as start). Search once more with feasibility emphasis and a
+        larger node limit, bounded in time so the run ends well within its quarter."""
+        if model.num_solutions > 0 or status != OptimizationStatus.NO_SOLUTION_FOUND:
+            return status
+        logging.warning(
+            "Geen oplossing binnen de knopenlimiet, nieuwe poging gericht op "
+            "een toegestane oplossing"
+        )
+        model.emphasis = SearchEmphasis.FEASIBILITY
+        model.max_nodes = 5000
+        model.max_seconds = 300
+        with _capture_native_stdout() as native:
+            status = model.optimize()
+        if self.debug or self.log_level <= logging.DEBUG:
+            _log_native_output(native["cbc_log"])
+        logging.info(f"Model status na nieuwe poging: {status}")
+        return status
 
     def save_mip_start(self, start_vars: dict) -> None:
         if self.debug:
@@ -1757,7 +1809,25 @@ class DaCalc(DaBase):
                 for _ in range(U + 1)
             ]  # end temp boiler
 
-            if (boiler_start_index > boiler_end_index) or (
+            # The estimate loop below moves boiler_end_index back to the first start
+            # whose heating runs past the horizon; the start constraint needs a start
+            # in [boiler_start_index, boiler_end_index). Same check as upstream #1068.
+            boiler_has_start = _boiler_has_start(
+                boiler_start_index,
+                boiler_end_index,
+                [boiler_act_temp - boiler_cooling * u for u in range(U)],
+                boiler_setpoint,
+                spec_heat_boiler,
+                cop_boiler,
+                power_boiler,
+                self.interval_s,
+            )
+            if not boiler_has_start and boiler_end_temp < boiler_bovengrens:
+                logging.warning(
+                    "Geen geschikte start voor boiler binnen de planningshorizon"
+                )
+
+            if (not boiler_has_start) or (boiler_start_index > boiler_end_index) or (
                 boiler_end_temp >= boiler_bovengrens
             ):  # geen boiler opwarming in deze periode
                 logging.info(
@@ -3927,6 +3997,7 @@ class DaCalc(DaBase):
                 status = model.optimize()
             if self.debug or self.log_level <= logging.DEBUG:
                 _log_native_output(native["cbc_log"])
+            status = self.retry_without_solution(model, status)
             end_calc = time.perf_counter()
             logging.info(f"Rekentijd: {end_calc - start_calc:<5.2f} sec")
             logging.info(f"Model status: {status}")
@@ -3941,6 +4012,7 @@ class DaCalc(DaBase):
                 status = model.optimize()
             if self.debug or self.log_level <= logging.DEBUG:
                 _log_native_output(native["cbc_log"])
+            status = self.retry_without_solution(model, status)
             if model.num_solutions == 0:
                 logging.warning(f"Geen oplossing voor: {self.strategy}")
                 return False
